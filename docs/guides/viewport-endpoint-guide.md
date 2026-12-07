@@ -6,7 +6,7 @@ This guide explains how the Map Service viewport endpoint (`GET /v1/viewport`) w
 
 ## 1. Overview and Purpose
 
-### What Is a Map Viewport?
+### What Is a Map Viewport
 
 When an operator opens the DWMS dashboard map, the rectangular area of the earth currently visible on their screen is called the **viewport**. Instead of naming a city or district, the map describes this visible box using four WGS 84 coordinates (longitude and latitude):
 
@@ -15,7 +15,9 @@ When an operator opens the DWMS dashboard map, the rectangular area of the earth
 
 Whenever the operator pans or zooms the map, those four numbers change to match the new area on screen.
 
-### Why Load Only the Visible Map Area?
+![How GET /v1/viewport filters map data to the visible screen](./assets/viewport-bbox-clipping.svg)
+
+### Why Load Only the Visible Map Area
 
 As field agents, citizens, and IoT smart bins submit reports over time, the database can hold tens of thousands of waste locations. Downloading every report in the country on page load would waste bandwidth and freeze the browser.
 
@@ -29,13 +31,14 @@ The viewport endpoint lives in `services/map/` (Python 3.11+ and FastAPI, listen
 
 ### PostGIS Spatial Schema (Feature 21)
 
-The Map Service reads waste report points from the `locations.waste_locations` table in **PostgreSQL 16 + PostGIS 3.4** (`geom` column in SRID `4326`). Following the service boundary rule in `CONTRIBUTING.md`, the Map Service only performs read queries on this read model and never writes or modifies waste reports.
+The Map Service reads waste report points from **PostgreSQL 16 + PostGIS 3.4** (`SRID 4326`). Following the service boundary rule in [CONTRIBUTING.md](../../CONTRIBUTING.md), the Map Service only performs read queries on this read model and never writes or modifies waste reports.
 
-When running the Map Service standalone before Feature 21's Alembic migration is applied, `services/map/db/read_model.sql` creates `locations.waste_locations` with `CREATE TABLE IF NOT EXISTS`, adds the spatial index, and inserts four sample locations so you can test the endpoint right away.
+- **Standalone local read model (`services/map/db/read_model.sql`):** Before Feature 21's canonical migration is merged, the local Docker Compose stack creates `locations.waste_locations` (`CREATE TABLE IF NOT EXISTS`), adds the `GiST` spatial index, and inserts four sample points so you can run and test `GET /v1/viewport` right away.
+- **Canonical schema alignment (Feature 18 and Feature 21):** In the `locations` service migration (`locations.waste_reports`), the table name is configurable via `WASTE_LOCATIONS_TABLE` (for example `WASTE_LOCATIONS_TABLE=waste_reports`), aliasing `location` (`geometry(POINT, 4326)`) and `observed_at` into the GeoJSON output while filtering out invalidated reports.
 
 ### Shared Map Color Palette (Feature 25)
 
-`GET /v1/viewport` returns category names (`amount_bucket` and `road_condition`), **not** hex color codes. Visual styling is owned by `services/map/style/palette.json` (Feature 25) and the legend/layer components (Features 26 and 40). Keeping hex values out of the viewport payload ensures a palette update never requires changing database rows.
+`GET /v1/viewport` returns category identifiers (`amount_bucket` and `road_condition`), **not** hex color codes. Visual styling is owned by `services/map/style/palette.json` (Feature 25, defined in [README.md](../../README.md)) and consumed by the legend and map layers (Features 26 and 40). Keeping hex values out of the viewport payload ensures a palette update never requires changing database rows.
 
 ### Redis Cache Service
 
@@ -58,7 +61,7 @@ When running the Map Service standalone before Feature 21's Alembic migration is
 
 ### Endpoint Path and HTTP Method
 
-```http
+```text
 GET /v1/viewport
 ```
 
@@ -93,10 +96,10 @@ Successful calls return `200 OK` with `Content-Type: application/geo+json` and a
 Each item in `features` is a GeoJSON `Point` (`coordinates` are ordered `[longitude, latitude]` per the GeoJSON standard) with five properties:
 
 - `id` — UUID of the waste location.
-- `amount_bucket` — coarse fill classification mapped to marker fill color, size, and glyph via `palette.json` (`empty`/`clear`, `low`, `moderate`, `high`, `overflow`, or `unknown`).
+- `amount_bucket` — coarse fill classification mapped to marker fill color, size, and glyph via `palette.json` (`empty`, `low`, `moderate`, `high`, `overflow`, or `unknown` derived when older than 7 days).
 - `waste_type` — reported material category (for example `organic`, `plastic`, `mixed`, `metal`).
 - `road_condition` — accessibility of the serving road segment mapped to stroke color and line pattern (`good`, `degraded`, `unpaved`, `impassable`).
-- `reported_at` — UTC timestamp in ISO-8601 format (`YYYY-MM-DDTHH:MM:SSZ`), used downstream to detect stale reports once older than the configured staleness threshold.
+- `reported_at` — UTC timestamp in ISO-8601 format (`YYYY-MM-DDTHH:MM:SSZ`), used downstream to detect stale reports once older than the configured 168-hour staleness threshold.
 
 ### Example Response
 
@@ -156,12 +159,39 @@ Using the seeded local read model, requesting the `0.0` to `0.1` box returns the
 
 ## 5. How Viewport Caching Works
 
+![Viewport request and Redis cache lifecycle](./assets/viewport-cache-flow.svg)
+
 ### Redis Cache Lookup and Expiration
 
 For each valid request, `ViewportCache` builds an exact key from the four bounds and zoom level:
 
 ```text
 viewport:<min_lon>:<min_lat>:<max_lon>:<max_lat>:<zoom_or_na>
+```
+
+```mermaid
+sequenceDiagram
+    participant C as Dashboard / Client
+    participant M as Map Service (:8002)
+    participant R as Redis 7 Cache
+    participant P as PostGIS 3.4
+
+    C->>M: GET /v1/viewport?min_lon=0&min_lat=0&max_lon=0.1&max_lat=0.1
+    M->>R: GET viewport:0.0:0.0:0.1:0.1:na
+    alt Key found in Redis (within 15s TTL)
+        R-->>M: Cached JSON + truncated flag
+        M-->>C: 200 OK (X-Cache: HIT, Cache-Control: public, max-age=15)
+    else Cache miss
+        R-->>M: nil
+        M->>P: ST_Intersects + ST_MakeEnvelope (GiST index)
+        P-->>M: Matching rows (up to 2001)
+        M->>R: SET key (EX = 15s)
+        M-->>C: 200 OK (X-Cache: MISS, Cache-Control: public, max-age=15)
+    else Redis offline or TTL = 0
+        M->>P: Fallback spatial query
+        P-->>M: Matching rows
+        M-->>C: 200 OK (X-Cache: BYPASS, Cache-Control: no-store)
+    end
 ```
 
 1. When `MAP_CACHE_TTL_SECONDS` is greater than `0` (default `15` seconds), the service checks Redis first.
@@ -179,7 +209,7 @@ Every `200 OK` response sets three headers so operators, tests, and browser cach
 | `X-Truncated` | `"true"`, `"false"` | `"true"` when more matching points exist in PostGIS than `MAP_MAX_FEATURES_PER_QUERY` (`2000`). |
 | `Cache-Control` | `public, max-age=15` or `no-store` | Allows short HTTP caching matching `MAP_CACHE_TTL_SECONDS` on `HIT`/`MISS`; sends `no-store` on `BYPASS`. |
 
-> **Note on palette updates and `ETag`:** Because `GET /v1/viewport` returns bucket names (`low`, `high`, `overflow`) while colors live in `palette.json`, palette version changes (`W/"dwms-palette-<version>"` in Feature 25) update client-side rendering rules independently while viewport data expires every `MAP_CACHE_TTL_SECONDS`.
+> **Note on palette updates and `ETag`:** Because `GET /v1/viewport` returns bucket IDs (`empty`, `low`, `high`, `overflow`) while colors live in `palette.json`, palette version changes (`W/"dwms-palette-<version>"` in Feature 25) update client-side rendering rules independently while viewport data expires every `MAP_CACHE_TTL_SECONDS`.
 
 ---
 
@@ -187,7 +217,7 @@ Every `200 OK` response sets three headers so operators, tests, and browser cach
 
 ### PostGIS Bounding-Box Filtering (`GiST` Index)
 
-To keep viewport queries fast, `locations.waste_locations` defines a PostGIS **GiST** index on the geometry column:
+To keep viewport queries fast, the spatial table defines a PostGIS **GiST** index on the geometry column:
 
 ```sql
 CREATE INDEX IF NOT EXISTS waste_locations_geom_gix
@@ -243,7 +273,7 @@ LIMIT :limit;
 
 ## 8. Verifying the Endpoint Locally
 
-### Step 1: Start the Stack with Docker Compose
+### Step 1 — Start the Stack with Docker Compose
 
 From the repository root (with Feature 24 checked out or merged):
 
@@ -263,7 +293,7 @@ Expected output:
 {"status":"ok","service":"map"}
 ```
 
-### Step 2: Test `MISS` vs `HIT` with `curl`
+### Step 2 — Test `MISS` vs `HIT` with `curl`
 
 Run the same viewport request twice within 15 seconds using `curl -i` so you can inspect the response headers:
 
@@ -278,7 +308,7 @@ curl -i "http://localhost:8002/v1/viewport?min_lon=0&min_lat=0&max_lon=0.1&max_l
 - On the **first** call, check that `X-Cache: MISS` and `X-Truncated: false` appear in the headers.
 - On the **second** call, check that `X-Cache: HIT` is returned with the exact same three GeoJSON features.
 
-### Step 3: Verify Bounds Validation
+### Step 3 — Verify Bounds Validation
 
 Send an inverted bounding box (`min_lon` greater than `max_lon`) to confirm validation returns `422`:
 
@@ -296,4 +326,4 @@ curl -i "http://localhost:8002/v1/viewport?min_lon=0.5&min_lat=0&max_lon=0.1&max
 | `X-Cache` is always `BYPASS` | `MAP_CACHE_TTL_SECONDS` is set to `0`, or the `redis` container is not reachable at `REDIS_URL`. | Check `docker compose ps` to confirm `redis` is `(healthy)` and verify `MAP_CACHE_TTL_SECONDS` is a positive integer (e.g. `15`). |
 | `X-Truncated` header is `"true"` | More than `MAP_MAX_FEATURES_PER_QUERY` (`2000`) waste points exist inside the requested box. | Zoom in to request a smaller bounding box (or use Feature 27 clustering once available at low zoom levels). |
 | `422 Unprocessable Entity` on valid-looking coordinates | `min_lon == max_lon` or `min_lat == max_lat` (a single point instead of a box), or `zoom` is a float instead of an integer `0–22`. | Ensure `min_lon < max_lon`, `min_lat < max_lat`, and `zoom` is a whole number from `0` to `22`. |
-| `503 Service Unavailable` (`"viewport store unavailable"`) | PostGIS container is down, still initializing, or `LOCATIONS_DATABASE_URL` / table name does not match the database. | Run `docker compose logs postgres map`, verify `postgres` is healthy, and confirm `locations.waste_locations` exists. |
+| `503 Service Unavailable` (`"viewport store unavailable"`) | PostGIS container is down, still initializing, or `LOCATIONS_DATABASE_URL` / table name does not match the database. | Run `docker compose logs postgres map`, verify `postgres` is healthy, and confirm `locations.waste_locations` (or `WASTE_LOCATIONS_TABLE=waste_reports`) exists. |
